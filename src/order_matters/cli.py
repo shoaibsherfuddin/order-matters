@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 import shlex
 import sys
 from collections.abc import Sequence
@@ -10,7 +11,7 @@ from pathlib import Path
 
 import order_matters
 from order_matters.hunt import Found, SuiteError, hunt, replay
-from order_matters.runner import Failure
+from order_matters.runner import Failure, in_order
 
 
 def save(found: Found, suite: Path, path: Path) -> None:
@@ -31,7 +32,7 @@ def load(path: Path) -> tuple[Found, Path | None]:
         raise SuiteError(f"{path} is not a saved failure") from error
 
 
-def show(found: Found, suite: Path, saved: Path) -> None:
+def show(found: Found, suite: Path, saved: Path | None) -> None:
     failure = found.failure
     print(f"Seed {found.seed}: {failure.test} fails after {len(found.original) - 1} earlier tests.")
     print(f"  {failure.error} at {failure.place}: {failure.message}\n")
@@ -51,9 +52,10 @@ def show(found: Found, suite: Path, saved: Path) -> None:
     print(f"From {len(found.original)} tests to {len(found.reduced)}, in {found.runs} runs:")
     for i, test in enumerate(found.reduced, 1):
         print(f"  {i:>3}. {test}")
-    print(f"\nReplay it:\n  order-matters replay {shlex.quote(str(saved))}")
-    print(f"Or with pytest alone, in {suite}:")
-    print(f"  python -m pytest -p no:randomly {shlex.join(found.reduced)}")
+    if saved:
+        print(f"\nReplay it:\n  order-matters replay {shlex.quote(str(saved))}")
+    print(f"Or with pytest alone, in {os.path.normpath(suite / found.root)}:")
+    print(f"  python -m pytest {shlex.join([*in_order(), *found.reduced])}")
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -68,6 +70,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     again.add_argument("file", type=Path)
     again.add_argument("--suite", type=Path, help="if it is not where it was")
     again.add_argument("--original", action="store_true", help="the long order, not the short one")
+    again.add_argument(
+        "--bisect", action="store_true", help="exit with 125 if it cannot be judged: git skips it"
+    )
     args = parser.parse_args(argv)
     try:
         if args.command == "hunt":
@@ -76,18 +81,26 @@ def main(argv: Sequence[str] | None = None) -> int:
             if not found:
                 print(f"No failure in {args.seeds} random orders. That is not a proof.")
                 return 0
-            save(found, args.suite, args.save)
+            try:
+                save(found, args.suite, args.save)
+            except OSError as error:  # The hunt may have taken long, so its result is not lost.
+                show(found, args.suite, None)
+                raise SuiteError(f"cannot write {args.save}: {error.strerror}") from error
             show(found, args.suite, args.save)
             return 2 if found.kind == "unstable" else 1
         found, suite = load(args.file)
         suite = args.suite or suite
         if suite is None:
             raise SuiteError("say with --suite where the tests are")
-        same = replay(found, suite, args.original)
         order = found.original if args.original else found.reduced
-        what = "fails in the same way" if same else "does not fail like that any more"
+        result = replay(found, suite, args.original)
+        if result == "different":
+            raise SuiteError(
+                f"the order of {len(order)} tests still fails, but it fails differently"
+            )
+        what = "fails in the same way" if result == "same" else "does not fail any more"
         print(f"{found.failure.test} {what}, with {len(order)} tests.")
-        return 1 if same else 0
+        return 1 if result == "same" else 0
     except SuiteError as error:
         print(f"order-matters: {error}", file=sys.stderr)
-        return 2
+        return 125 if args.command == "replay" and args.bisect else 2

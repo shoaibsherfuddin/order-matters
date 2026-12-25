@@ -3,6 +3,7 @@
 import filecmp
 import json
 import shlex
+import shutil
 import subprocess
 import sys
 from dataclasses import replace
@@ -89,7 +90,7 @@ def test_z(): state.clear()
     done = run(folder, names)
     assert done.failure is not None
     assert "another" in run(folder, [names[1], names[3]]).failure.message
-    assert explain(folder, 0, done.ran, done.failure, done.collected).reduced == tuple(names)
+    assert explain(folder, 0, done, done.collected).reduced == tuple(names)
 
 
 def test_a_failure_is_known_by_its_place_and_not_by_its_message(suite):
@@ -111,7 +112,7 @@ def test_target(untidy): check()
     assert failure is not None
     assert (failure.phase, failure.error, failure.place) == ("call", "ValueError", "test_it.py:5")
     assert failure.message == "2 earlier tests"
-    assert explain(folder, 0, done.ran, failure, done.collected).reduced == done.ran[1:]
+    assert explain(folder, 0, done, done.collected).reduced == done.ran[1:]
 
 
 def test_replay_runs_what_was_asked_for_and_compares_the_failure():
@@ -119,9 +120,94 @@ def test_replay_runs_what_was_asked_for_and_compares_the_failure():
     failure = run(shop, [CACHE, YEN, TEA]).failure
     assert failure is not None
     found = Found("order", 1, failure, original=(TEA,), reduced=(CACHE, YEN, TEA), runs=1)
-    assert replay(found, shop)
-    assert not replay(found, shop, original=True)
-    assert not replay(replace(found, failure=replace(failure, place="elsewhere.py:1")), shop)
+    assert replay(found, shop) == "same"
+    assert replay(found, shop, original=True) == "gone"
+    for change in ({"place": "elsewhere.py:5"}, {"code": "assert False"}, {"error": "KeyError"}):
+        other = replace(found, failure=replace(failure, **change))
+        assert replay(other, shop) == "different"
+
+
+def copy_of_the_shop(tmp_path, name="copy"):
+    ignore = shutil.ignore_patterns("__pycache__")
+    return Path(shutil.copytree(SAMPLES / "shop", tmp_path / name, ignore=ignore))
+
+
+@pytest.fixture
+def saved(tmp_path):
+    failure = run(SAMPLES / "shop", [CACHE, YEN, TEA]).failure
+    assert failure is not None
+    path = tmp_path / "failure.json"
+    cli.save(Found("order", 1, failure, (CACHE, YEN, TEA), (CACHE, YEN, TEA), 1), Path("x"), path)
+    return path
+
+
+def test_a_line_added_above_the_failure_does_not_hide_it(tmp_path, saved, capsys):
+    shop = copy_of_the_shop(tmp_path)
+    test = shop / "test_invoice.py"
+    test.write_text("# A comment.\n" + test.read_text())
+    assert cli.main(["replay", str(saved), "--suite", str(shop)]) == 1
+    assert "fails in the same way" in capsys.readouterr().out
+
+
+def test_another_failure_is_not_taken_for_a_repair(tmp_path, saved, capsys):
+    shop = copy_of_the_shop(tmp_path)
+    test = shop / "test_currency.py"
+    test.write_text("raise_it = 1 / 0\n" + test.read_text())
+    assert cli.main(["replay", str(saved), "--suite", str(shop)]) == 2  # Cannot be collected.
+    test.write_text((SAMPLES / "shop/test_currency.py").read_text().replace("==", "!="))
+    capsys.readouterr()
+    assert cli.main(["replay", str(saved), "--suite", str(shop)]) == 2
+    assert "fails differently" in capsys.readouterr().err
+
+
+def test_bisect_skips_a_commit_that_cannot_be_judged(tmp_path, saved):
+    shop = copy_of_the_shop(tmp_path)
+    arguments = ["replay", str(saved), "--bisect", "--suite"]
+    assert cli.main([*arguments, str(shop)]) == 1
+    assert cli.main([*arguments, str(SAMPLES / "shop-fixed")]) == 0
+    (shop / "test_invoice.py").unlink()
+    assert cli.main([*arguments, str(shop)]) == 125
+
+
+def plain_command(out):
+    """Runs the printed command where the output says."""
+    lines = out.splitlines()
+    i = next(i for i, line in enumerate(lines) if line.startswith("Or with pytest alone, in "))
+    folder = lines[i].removeprefix("Or with pytest alone, in ").removesuffix(":")
+    words = shlex.split(lines[i + 1])[1:]
+    return subprocess.run([sys.executable, *words], cwd=folder, capture_output=True, text=True)
+
+
+def test_the_plain_command_works_for_a_suite_inside_a_project(tmp_path, capsys):
+    (tmp_path / "pyproject.toml").write_text("[tool.pytest.ini_options]\n")
+    shop = copy_of_the_shop(tmp_path, "tests")
+    (shop / "pytest.ini").unlink()
+    saved = tmp_path / "failure.json"
+    assert cli.main(["hunt", str(shop), "--save", str(saved)]) == 1
+    plain = plain_command(capsys.readouterr().out)
+    assert "1 failed, 2 passed" in plain.stdout
+    assert str(tmp_path) not in saved.read_text()
+
+
+@pytest.mark.parametrize(
+    ("plugin", "options"), [("xdist", "-n 2"), ("pytest_randomly", "--randomly-seed=3")]
+)
+def test_options_of_other_plugins_in_the_suite_do_no_harm(tmp_path, capsys, plugin, options):
+    pytest.importorskip(plugin)
+    shop = copy_of_the_shop(tmp_path)
+    (shop / "pytest.ini").write_text(f"[pytest]\naddopts = {options}\n")
+    assert cli.main(["hunt", str(shop), "--save", str(tmp_path / "failure.json")]) == 1
+    out = capsys.readouterr().out
+    assert "needs 2 earlier tests" in out
+    assert "1 failed, 2 passed" in plain_command(out).stdout
+
+
+def test_the_result_is_shown_even_if_it_cannot_be_saved(tmp_path, capsys):
+    where = str(tmp_path / "missing" / "failure.json")
+    assert cli.main(["hunt", str(SAMPLES / "shop"), "--save", where]) == 2
+    printed = capsys.readouterr()
+    assert "needs 2 earlier tests" in printed.out and "Replay it" not in printed.out
+    assert "cannot write" in printed.err
 
 
 def test_a_test_that_relies_on_an_earlier_one_is_told_apart(suite):
@@ -182,11 +268,9 @@ def test_the_commands_and_their_exit_codes(tmp_path, capsys):
     assert "fails in the same way" in capsys.readouterr().out
     assert cli.main(["replay", str(saved), "--suite", shop, "--original"]) == 1
     assert cli.main(["replay", str(saved), "--suite", str(SAMPLES / "shop-fixed")]) == 0
-    assert "does not fail like that" in capsys.readouterr().out
+    assert "does not fail any more" in capsys.readouterr().out
 
-    command = next(line for line in out.splitlines() if "-m pytest" in line).strip()
-    words = shlex.split(command)[1:]
-    plain = subprocess.run([sys.executable, *words], cwd=shop, capture_output=True, text=True)
+    plain = plain_command(out)
     assert plain.returncode == 1
     assert "1 failed, 2 passed" in plain.stdout
 

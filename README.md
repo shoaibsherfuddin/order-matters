@@ -43,7 +43,7 @@ uv run order-matters replay failure.json --suite samples/shop-fixed   # repaired
 uv run pytest
 ```
 
-`hunt` also prints a plain `python -m pytest ...` line, so a colleague can see the failure without this tool.
+`hunt` also prints a plain `python -m pytest ...` line and the folder to run it in, so a colleague can see the failure without this tool.
 
 | | Random orders that fail (seeds 1 to 200) |
 | --- | --- |
@@ -60,7 +60,9 @@ Install it in the environment that runs your tests, then:
 order-matters hunt path/to/suite --seeds 100 --save failure.json
 ```
 
-The file keeps the seed, both orders and the failure. `hunt` exits with 0 if no order failed, 1 if one did and 2 if it cannot judge. `replay` exits with 1 as long as the failure is there and 0 when it is gone, which also suits `git bisect run`.
+The file keeps the seed, both orders and the failure. `hunt` exits with 0 if no order failed, 1 if one did and 2 if it cannot judge.
+
+`replay` exits with 1 as long as the failure is there and with 0 only if the whole order passes. If a test is missing or the order fails in a different way, that is no repair, and it exits with 2. For `git bisect run`, add `--bisect`: then it exits with 125 in that case, and git skips the commit.
 
 ## How it works
 
@@ -70,7 +72,7 @@ The file keeps the seed, both orders and the failure. `hunt` exits with 0 if no 
 
 Every run is a new process, so nothing is left over from the last one. The hash seed is fixed, so that the order of sets does not add chance.
 
-**"In the same way"** means the same test, phase, type of error and line. Without the line, shrinking could slide to another failure of the same test and explain the wrong bug. The message may differ, because it often contains counts or times.
+**"In the same way"** means the same test, phase, type of error and line. Without the line, shrinking could slide to another failure of the same test and explain the wrong bug. The message may differ, because it often contains counts or times. `replay` compares the text of the line and not its number, so that an edit further up in the file does not look like a repair.
 
 If the test also fails alone, there is nothing to shrink. The tool says that the test relies on one that normally runs before it, but not which one.
 
@@ -81,6 +83,7 @@ If the test also fails alone, there is nothing to shrink. The tool says that the
 - **It names the tests, not the bug.** The rest is reading three tests instead of fifteen.
 - It explains the first failure of a random order. Repair it and hunt again.
 - No failure in 30 orders is not a proof. A cause that needs three tests in one exact order shows up in about one of six orders, or less if other tests tidy up in between.
+- `pytest-xdist` and `pytest-randomly` may be installed and configured in the suite; they are told to leave the order alone. Other plugins that change the order while the tests run are not handled.
 - Every attempt starts pytest, so a suite that takes a minute needs a minute for each attempt.
 
 ## Related work

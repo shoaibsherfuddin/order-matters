@@ -29,6 +29,8 @@ jobs:
       - run: uv run ruff format --check
       - run: uv run mypy
       - run: uv run pytest
+      - name: Again, with the plugins that change the order installed
+        run: uv run --with pytest-xdist --with pytest-randomly pytest
       - name: The sample has an order problem, and its replay fails too
         run: |
           code=0

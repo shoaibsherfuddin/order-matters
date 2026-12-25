@@ -7,6 +7,7 @@ import sys
 import tempfile
 from collections.abc import Sequence
 from dataclasses import dataclass, field
+from importlib.util import find_spec
 from pathlib import Path
 
 from order_matters.plugin import VARIABLE
@@ -26,7 +27,16 @@ class Failure:
     phase: str  # setup, call or teardown
     error: str
     place: str  # The last line of the suite's own code in the traceback.
+    code: str  # The text of that line.
     message: str = field(compare=False, default="")
+
+    def like(self, other: "Failure") -> bool:
+        """The same failure, even if lines were added or removed above it."""
+
+        def key(f: Failure) -> tuple[str, ...]:
+            return f.test, f.phase, f.error, f.place.rpartition(":")[0], f.code
+
+        return key(self) == key(other)
 
 
 @dataclass(frozen=True)
@@ -34,6 +44,19 @@ class Run:
     collected: tuple[str, ...]
     ran: tuple[str, ...]
     failure: Failure | None  # The first one. Nothing runs after it.
+    root: str  # The folder that the names of the tests start from, seen from the suite.
+
+
+def in_order() -> list[str]:
+    """Options that keep other plugins from changing the order.
+
+    A plugin that is only blocked no longer knows its own options, and pytest then refuses a suite
+    that has them in its configuration.
+    """
+    options = ["-n", "0"] if find_spec("xdist") else []
+    if find_spec("pytest_randomly"):
+        return [*options, "--randomly-seed=0", "--randomly-dont-reorganize"]
+    return [*options, "-p", "no:randomly"]
 
 
 def run(suite: Path, order: Sequence[str] | None = None) -> Run:
@@ -49,10 +72,10 @@ def run(suite: Path, order: Sequence[str] | None = None) -> Run:
             "PYTHONHASHSEED": "0",
             "PYTHONDONTWRITEBYTECODE": "1",
         }
-        options = "-x -q -p order_matters.plugin -p no:cacheprovider -p no:randomly -p no:xdist"
+        options = ["-x", "-q", "-p", "order_matters.plugin", "-p", "no:cacheprovider"]
         try:
             done = subprocess.run(
-                [sys.executable, "-m", "pytest", *options.split()],
+                [sys.executable, "-m", "pytest", *options, *in_order()],
                 cwd=suite,
                 env=environment,
                 capture_output=True,
@@ -61,9 +84,10 @@ def run(suite: Path, order: Sequence[str] | None = None) -> Run:
             )
         except subprocess.TimeoutExpired as error:
             raise SuiteError(f"a run took more than {LONGEST} s") from error
-        if done.returncode not in (0, 1) or not result.exists():
+        data = json.loads(result.read_text()) if result.exists() else {}
+        # With -x, pytest also exits with 1 if a file cannot be loaded. Then no test has failed.
+        if done.returncode != (1 if data.get("failure") else 0) or not data:
             lines = [line for line in (done.stdout + done.stderr).splitlines() if line.strip()]
             raise SuiteError(f"pytest cannot run {suite.name}:\n" + "\n".join(lines[-8:]))
-        data = json.loads(result.read_text())
     failure = Failure(**data["failure"]) if data["failure"] else None
-    return Run(tuple(data["collected"]), tuple(data["ran"]), failure)
+    return Run(tuple(data["collected"]), tuple(data["ran"]), failure, data["root"])

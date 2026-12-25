@@ -1,6 +1,7 @@
 """Runs inside pytest: puts the tests in the wanted order and writes down the first failure."""
 
 import json
+import linecache
 import os
 from collections.abc import Generator
 from pathlib import Path
@@ -18,6 +19,10 @@ class Recorder:
         self.collected: list[str] = []
         self.ran: list[str] = []
         self.failure: dict[str, str] | None = None
+        self.root = "."  # The names of the tests are relative to this folder.
+
+    def pytest_sessionstart(self, session: pytest.Session) -> None:
+        self.root = os.path.relpath(session.config.rootpath)
 
     # The outermost wrapper has the last word, also after pytest has grouped tests by fixture.
     @pytest.hookimpl(wrapper=True, tryfirst=True)
@@ -40,7 +45,7 @@ class Recorder:
     ) -> Generator[None, pytest.TestReport, pytest.TestReport]:
         report = yield
         if report.failed and self.failure is None:
-            error, place, message = "strict xfail", "", ""
+            error, place, code, message = "strict xfail", "", "", ""
             if call.excinfo is not None:
                 error = call.excinfo.typename
                 message = (str(call.excinfo.value).splitlines() or [""])[0]
@@ -48,11 +53,13 @@ class Recorder:
                     path = Path(entry.path)
                     if path.is_relative_to(item.config.rootpath):
                         place = f"{path.relative_to(item.config.rootpath)}:{entry.lineno + 1}"
+                        code = linecache.getline(str(path), entry.lineno + 1).strip()
             self.failure = {
                 "test": item.nodeid,
                 "phase": report.when or "",
                 "error": error,
                 "place": place,
+                "code": code,
                 "message": message,
             }
         return report
@@ -62,6 +69,7 @@ class Recorder:
             "collected": self.collected,
             "ran": self.ran,
             "failure": self.failure,
+            "root": self.root,
         }
         self.result.write_text(json.dumps(data))
 
